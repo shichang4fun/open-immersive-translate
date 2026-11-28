@@ -7,6 +7,7 @@ import type {
   Config,
   GlossaryEntry,
   LangCode,
+  LegacyParagraphEncoding,
   TranslateParagraph,
   TranslationContext,
 } from "../shared/types";
@@ -41,6 +42,7 @@ export interface TranslateParagraphsRequest {
   serviceId: string;
   glossary?: GlossaryEntry[];
   context?: TranslationContext;
+  cacheScope?: string;
   onPartial?(serviceId: string, text: string): void | Promise<void>;
   onResult(batchResults: ParagraphTranslationResult[]): void | Promise<void>;
   signal?: AbortSignal;
@@ -272,6 +274,7 @@ export class TranslationScheduler {
         serviceId,
         glossary: request.glossary,
         context: request.context,
+        cacheScope: request.cacheScope,
         onResult: (results) => {
           for (const result of results) delivered.add(result.id);
           emit({
@@ -361,18 +364,73 @@ export class TranslationScheduler {
       } else if (!supports(fallback)) {
         fallback = undefined;
       }
-      const cacheKeys = request.items.map((item) =>
+      const keyFor = (text: string, scope?: string): TranslationCacheKey =>
         this.cacheKey(
           primary.id,
           request.from,
           request.to,
-          item.text,
+          text,
           request.glossary,
           request.context,
-        ),
+          scope,
+        );
+      const cacheKeys = request.items.map(({ text }) =>
+        keyFor(text, request.cacheScope),
       );
       const cached = await this.cache.getMany(cacheKeys);
       if (controller.signal.aborted) throw cancellationError(primary.id);
+      if (request.cacheScope) {
+        const missing = cached.flatMap((value, index) =>
+          value ? [] : [index],
+        );
+        if (missing.length) {
+          const candidates = missing.flatMap((index) => {
+            const { text, legacyEncoding } = request.items[index];
+            const keys: Array<{
+              index: number;
+              key: TranslationCacheKey;
+              encoding?: LegacyParagraphEncoding;
+            }> = [{ index, key: keyFor(text) }];
+            if (legacyEncoding) {
+              keys.push(
+                {
+                  index,
+                  key: keyFor(legacyEncoding.text, request.cacheScope),
+                  encoding: legacyEncoding,
+                },
+                {
+                  index,
+                  key: keyFor(legacyEncoding.text),
+                  encoding: legacyEncoding,
+                },
+              );
+            }
+            return keys;
+          });
+          // Promote old context-keyed entries and exact matches for the previous DOM encoding.
+          const legacy = await this.cache.getMany(
+            candidates.map(({ key }) => key),
+          );
+          if (controller.signal.aborted) throw cancellationError(primary.id);
+          const promotions = legacy.flatMap((value, offset) => {
+            const { index, encoding } = candidates[offset];
+            if (!value || cached[index]) return [];
+            const promoted = encoding
+              ? {
+                  ...value,
+                  text: value.text.replace(
+                    /\{\/?\d+\}/g,
+                    (token) => encoding.replacements[token] ?? token,
+                  ),
+                }
+              : value;
+            cached[index] = promoted;
+            return [{ key: cacheKeys[index], value: promoted }];
+          });
+          if (promotions.length) await this.cache.setMany(promotions);
+          if (controller.signal.aborted) throw cancellationError(primary.id);
+        }
+      }
 
       const hits: ParagraphTranslationResult[] = [];
       const misses: SchedulerParagraph[] = [];
@@ -432,14 +490,7 @@ export class TranslationScheduler {
               ? []
               : [
                   {
-                    key: this.cacheKey(
-                      primary.id,
-                      request.from,
-                      request.to,
-                      batch[index].text,
-                      request.glossary,
-                      request.context,
-                    ),
+                    key: keyFor(batch[index].text, request.cacheScope),
                     value: { text: value.text, ts: Date.now() },
                   },
                 ],
@@ -476,9 +527,11 @@ export class TranslationScheduler {
     text: string,
     glossary?: GlossaryEntry[],
     context?: TranslationContext,
+    scope?: string,
   ): TranslationCacheKey {
-    const variant =
-      glossary?.length || context
+    const variant = scope
+      ? JSON.stringify({ glossary: glossary ?? [], scope })
+      : glossary?.length || context
         ? JSON.stringify({ glossary: glossary ?? [], context: context ?? null })
         : undefined;
     return { serviceId, from, to, text, ...(variant ? { variant } : {}) };

@@ -45,6 +45,8 @@ let server: Server;
 let origin: string;
 let fixturePdf: Uint8Array;
 let profileSequence = 0;
+const youtubeProviderCalls: string[] = [];
+const subtitleProviderCalls: string[][] = [];
 
 test.beforeAll(async () => {
   const fixture = await readFile(
@@ -63,6 +65,31 @@ test.beforeAll(async () => {
   fixturePdf = await pdf.save();
 
   server = createServer((request, response) => {
+    const url = new URL(request.url ?? "/", "http://localhost");
+    if (url.pathname === "/youtube-translation") {
+      const text = url.searchParams.get("text") ?? "";
+      youtubeProviderCalls.push(text);
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ translation: `[zh] ${text}` }));
+      return;
+    }
+    if (url.pathname === "/subtitle-translation") {
+      request.setEncoding("utf8");
+      let body = "";
+      request.on("data", (chunk) => (body += chunk));
+      request.on("end", () => {
+        const { messages } = JSON.parse(body) as { messages: Array<{ content: string }> };
+        const texts = [...messages.at(-1)!.content.matchAll(/^ {2}text: (.+)$/gm)]
+          .map(([, text]) => JSON.parse(text) as string);
+        subtitleProviderCalls.push(texts);
+        const content = texts.map((text, index) =>
+          `- id: ${index + 1}\n  text: ${JSON.stringify(`[zh] ${text}`)}`,
+        ).join("\n");
+        response.writeHead(200, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ choices: [{ message: { content } }] }));
+      });
+      return;
+    }
     if (request.url === "/fixture.pdf") {
       response.writeHead(200, {
         "Access-Control-Allow-Origin": "*",
@@ -94,6 +121,153 @@ async function extensionWorker(context: BrowserContext): Promise<Worker> {
   return context.serviceWorkers()[0] ?? context.waitForEvent("serviceworker");
 }
 
+test("YouTube history waits for new watch metadata and restores cached translations", async ({
+  playwright,
+}) => {
+  const { context, worker } = await launchExtension(playwright);
+  try {
+    await selectMockService(worker, {
+      service: "watch-test",
+      services: {
+        "watch-test": {
+          kind: "custom-http",
+          enabled: true,
+          baseUrl: `${origin}/youtube-translation?text={{text}}`,
+          method: "GET",
+          responseJsonPath: "translation",
+          rateLimit: { concurrency: 4, rps: 1000 },
+        },
+      },
+    });
+    const page = await context.newPage();
+    const site = "https://www.youtube.com";
+    await page.route(`${site}/**`, (route) =>
+      route.fulfill({
+        contentType: "text/html",
+        body: `<!doctype html><html lang="en"><title>Initial watch context</title><body>
+          <ytd-watch-flexy video-id="first"><ytd-watch-metadata>
+            <h1><yt-formatted-string>First video title</yt-formatted-string></h1>
+            <div id="description-inline-expander"><yt-attributed-string>First video description.</yt-attributed-string></div>
+          </ytd-watch-metadata>
+          <ytd-comments><ytd-comment-thread-renderer><p id="content-text">First video comment.</p></ytd-comment-thread-renderer></ytd-comments>
+          </ytd-watch-flexy>
+          <a href="/watch?v=second">Recommended video</a>
+          <button type="button">Finish navigation</button>
+          <script>
+            const watch = document.querySelector('ytd-watch-flexy');
+            let visits = 0;
+            const begin = () => document.dispatchEvent(new Event('yt-navigate-start'));
+            document.querySelector('a').onclick = (event) => {
+              event.preventDefault();
+              begin();
+              history.pushState({}, '', event.currentTarget.href);
+            };
+            addEventListener('popstate', begin);
+            document.querySelector('button').onclick = () => {
+              const id = new URLSearchParams(location.search).get('v');
+              const label = id === 'first' ? 'First' : 'Second';
+              document.title = label + ' watch context, visit ' + ++visits;
+              watch.setAttribute('video-id', id);
+              watch.querySelector('yt-formatted-string').firstChild.nodeValue = label + ' video title';
+              watch.querySelector('yt-attributed-string').firstChild.nodeValue = label + ' video description.';
+              document.dispatchEvent(new Event('yt-navigate-finish'));
+              const comment = document.createElement('p');
+              comment.id = 'content-text';
+              comment.textContent = label + ' video comment.';
+              watch.querySelector('#content-text').replaceWith(comment);
+            };
+          </script></body></html>`,
+      }),
+    );
+    await page.goto(`${site}/watch?v=first`);
+    await expect.poll(() => contentState(worker, site)).toMatchObject({ ready: true });
+    expect(await sendToArticleTab(worker, { type: "toggleTranslate" }, site)).toBe(true);
+    const title = page.locator("h1 .imt-target:not(.imt-loading)");
+    const description = page.locator("#description-inline-expander .imt-target:not(.imt-loading)");
+    const comment = page.locator("#content-text .imt-target:not(.imt-loading)");
+    const expectTranslated = async (label: string) => {
+      await expect(title).toHaveText(`[zh] ${label} video title`);
+      await expect(description).toHaveText(`[zh] ${label} video description.`);
+      await expect(comment).toHaveText(`[zh] ${label} video comment.`);
+    };
+    const expectNavigation = async (id: "first" | "second") => {
+      await expect(page).toHaveURL(`${site}/watch?v=${id}`);
+      await expect(title).toHaveCount(0);
+      await expect(description).toHaveCount(0);
+      await page.getByRole("button", { name: "Finish navigation" }).click();
+      await expectTranslated(id === "first" ? "First" : "Second");
+    };
+    await expectTranslated("First");
+    await page.getByRole("link", { name: "Recommended video" }).click();
+    await expectNavigation("second");
+    await page.goBack();
+    await expectNavigation("first");
+    await page.goForward();
+    await expectNavigation("second");
+    for (const label of ["First", "Second"]) {
+      for (const content of ["title", "description.", "comment."]) {
+        const source = `${label} video ${content}`;
+        expect(
+          youtubeProviderCalls.filter((text) => text === source),
+        ).toHaveLength(1);
+      }
+    }
+  } finally {
+    await context.close();
+  }
+});
+
+test("YouTube reuses a pinned comment translation after emoji markup loads", async ({
+  playwright,
+}) => {
+  const { context, worker } = await launchExtension(playwright);
+  const commentText = "A stable pinned YouTube comment.";
+  const link = "https://example.com/pinned-comment";
+  const url = "https://www.youtube.com/watch?v=pinned-comment-fixture";
+  try {
+    await selectMockService(worker, {
+      service: "pinned-comment-test",
+      services: {
+        "pinned-comment-test": {
+          kind: "custom-http",
+          enabled: true,
+          baseUrl: `${origin}/youtube-translation?text={{text}}`,
+          method: "GET",
+          responseJsonPath: "translation",
+        },
+      },
+    });
+    const loadedEmoji = '<img alt="👇" width="16" height="16" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7">';
+    for (const emoji of ["", loadedEmoji]) {
+      const page = await context.newPage();
+      await page.route(url, (route) =>
+        route.fulfill({
+          contentType: "text/html",
+          body: `<!doctype html><html lang="en"><meta charset="utf-8"><title>Pinned comment fixture</title><body>
+            <ytd-watch-flexy video-id="pinned-comment-fixture"><ytd-comments>
+              <ytd-comment-thread-renderer><yt-attributed-string id="content-text">
+                <span>${commentText} <span class="ytAttributedStringInlineBlockMod">${emoji}</span> <span><a href="${link}">${link}</a></span></span>
+              </yt-attributed-string></ytd-comment-thread-renderer>
+            </ytd-comments></ytd-watch-flexy></body></html>`,
+        }),
+      );
+      await page.goto(url);
+      await expect.poll(() => contentState(worker, url)).toMatchObject({ ready: true });
+      expect(await sendToArticleTab(worker, { type: "toggleTranslate" }, url)).toBe(true);
+      const translated = page.locator("#content-text .imt-target:not(.imt-loading)");
+      await expect(translated).toContainText(commentText);
+      await expect(translated.locator("a")).toHaveAttribute("href", link);
+      expect(
+        youtubeProviderCalls.filter((text) => text.includes(commentText)),
+      ).toHaveLength(1);
+      if (emoji) await expect(translated.locator('img[alt="👇"]')).toHaveCount(1);
+      await page.close();
+    }
+  } finally {
+    await context.close();
+  }
+});
+
 test("YouTube loads captions with CC off and offers a compact independent popup switch", async ({
   playwright,
 }, testInfo) => {
@@ -102,6 +276,16 @@ test("YouTube loads captions with CC off and offers a compact independent popup 
     await selectMockService(worker, {
       uiLanguage: "en",
       subtitle: { enabled: true, youtube: true, preTranslation: true },
+      service: "subtitle-test",
+      services: {
+        "subtitle-test": {
+          kind: "openai-compatible",
+          enabled: true,
+          baseUrl: origin,
+          apiPath: "/subtitle-translation",
+          stream: false,
+        },
+      },
     });
     const samples = 8000 * 6;
     const wav = Buffer.alloc(44 + samples, 128);
@@ -132,8 +316,13 @@ test("YouTube loads captions with CC off and offers a compact independent popup 
                 : [
                     {
                       tStartMs: 0,
-                      dDurationMs: 6000,
+                      dDurationMs: 2500,
                       segs: [{ utf8: "Hello from YouTube." }],
+                    },
+                    {
+                      tStartMs: 2500,
+                      dDurationMs: 3500,
+                      segs: [{ utf8: "A second subtitle." }],
                     },
                   ],
           }),
@@ -175,6 +364,11 @@ test("YouTube loads captions with CC off and offers a compact independent popup 
     await expect(
       page.locator('[data-imt="subtitle-overlay"] .translation'),
     ).toContainText("[zh] Hello from YouTube.", { timeout: 10000 });
+    expect(subtitleProviderCalls).toEqual([
+      ["Hello from YouTube.", "A second subtitle."],
+    ]);
+    // A native toolbar popup starts measuring before the full UI has loaded.
+    await popup.setViewportSize({ width: 200, height: 600 });
     await popup.goto(`chrome-extension://${extensionId}/popup.html`);
     await page.bringToFront();
     await popup.reload();
@@ -183,12 +377,18 @@ test("YouTube loads captions with CC off and offers a compact independent popup 
     });
     await expect(toggle).toBeChecked();
     const bounds = await popup.locator(".popup-shell").boundingBox();
-    expect(bounds!.width).toBe(380);
+    expect(bounds!.width).toBe(400);
     expect(bounds!.height).toBeLessThanOrEqual(600);
     await popup.setViewportSize({
-      width: 380,
+      width: bounds!.width,
       height: Math.ceil(bounds!.height),
     });
+    expect(await popup.evaluate(() => document.documentElement.scrollWidth)).toBe(400);
+    for (const name of ["Translation service", "Target language"]) {
+      const select = await popup.getByRole("combobox", { name }).boundingBox();
+      expect(select!.width).toBeGreaterThanOrEqual(220);
+      expect(select!.x + select!.width).toBeLessThanOrEqual(380);
+    }
     await popup.screenshot({ path: testInfo.outputPath("popup-light.png") });
     await popup.emulateMedia({ colorScheme: "dark" });
     await popup.screenshot({ path: testInfo.outputPath("popup-dark.png") });
@@ -256,7 +456,7 @@ test("X popup persists floating control visibility independently of captions", a
     await popup.reload();
     await expect(visibility).not.toBeChecked();
     await expect(subtitles).toBeChecked();
-    await popup.setViewportSize({ width: 380, height: 600 });
+    await popup.setViewportSize({ width: 400, height: 600 });
     await popup.screenshot({ path: testInfo.outputPath("x-popup-floating-control.png"), fullPage: true });
   } finally {
     await context.close();
@@ -775,7 +975,7 @@ async function selectMockService(
       config: {
         ...config,
         ...configPatch,
-        service: "mock",
+        service: configPatch.service ?? "mock",
         services: {
           ...services,
           ...((configPatch.services as Record<string, unknown> | undefined) ??
@@ -804,6 +1004,7 @@ async function selectMockService(
 async function sendToArticleTab(
   worker: Worker,
   message: Record<string, unknown>,
+  pageOrigin = origin,
 ): Promise<boolean> {
   return worker.evaluate(
     async ({ pageOrigin, runtimeMessage }) => {
@@ -820,7 +1021,7 @@ async function sendToArticleTab(
         return false;
       }
     },
-    { pageOrigin: origin, runtimeMessage: message },
+    { pageOrigin, runtimeMessage: message },
   );
 }
 

@@ -2,9 +2,9 @@ import type {
   BilingualSubtitleCue,
   SubtitleCue,
 } from "../../../shared/subtitle-types";
-import type { FeatureContext } from "../context";
+import type { SubtitleTranslationContext } from "../context";
 
-export const MAX_CUES_PER_BATCH = 50;
+export const MAX_CUES_PER_BATCH = 16;
 export const MAX_CHARS_PER_BATCH = 4_000;
 export const DEFAULT_ROLLING_WINDOW_SECONDS = 60;
 export const MAX_DISPLAY_CHARS = 80;
@@ -99,26 +99,29 @@ export interface SubtitleEngineOptions {
   preTranslation?: boolean;
   rollingWindowSeconds?: number;
   cache?: Map<string, string>;
+  visible?: boolean;
 }
 
 /** Translate and cache a timed cue stream for live rendering. */
 export class SubtitleEngine {
   private readonly cache: Map<string, string>;
-  private readonly inFlight = new Map<string, Promise<string>>();
   private readonly listeners = new Set<
     (cues: readonly BilingualSubtitleCue[]) => void
   >();
   private cues: BilingualSubtitleCue[] = [];
-  private generation = 0;
+  private run?: { controller: AbortController; done: Promise<void> };
+  private currentTime = 0;
   private disposed = false;
   private preTranslation: boolean;
+  private visible: boolean;
   private readonly rollingWindowSeconds: number;
 
   constructor(
-    private readonly ctx: Pick<FeatureContext, "config" | "translateText">,
+    private readonly ctx: SubtitleTranslationContext,
     options: SubtitleEngineOptions = {},
   ) {
     this.preTranslation = options.preTranslation ?? true;
+    this.visible = options.visible ?? true;
     this.rollingWindowSeconds =
       options.rollingWindowSeconds ?? DEFAULT_ROLLING_WINDOW_SECONDS;
     this.cache = options.cache ?? new Map();
@@ -142,44 +145,34 @@ export class SubtitleEngine {
 
   async load(input: readonly SubtitleCue[], currentTime = 0): Promise<void> {
     if (this.disposed) return;
-    const generation = ++this.generation;
+    this.cancel();
+    this.currentTime = currentTime;
     this.cues = batchCueSentences(input).map((cue, index) => ({
       ...cue,
       id: cue.id ?? `subtitle-${index + 1}`,
     }));
     this.emit();
-    if (this.preTranslation) {
-      await this.translateIndices(
-        this.cues
-          .map((_, index) => index)
-          .sort(
-            (a, b) =>
-              Number(this.cues[a].end <= currentTime) -
-                Number(this.cues[b].end <= currentTime) || a - b,
-          ),
-        generation,
-      );
-    }
+    if (this.preTranslation) await this.schedule();
   }
 
   async setPreTranslation(enabled: boolean): Promise<void> {
-    if (this.disposed) return;
+    if (this.disposed || this.preTranslation === enabled) return;
     this.preTranslation = enabled;
-    if (enabled) {
-      await this.translateIndices(
-        this.cues.map((_, index) => index),
-        this.generation,
-      );
-    }
+    this.cancel();
+    await this.schedule();
+  }
+
+  async setVisible(visible: boolean, currentTime: number): Promise<void> {
+    this.currentTime = currentTime;
+    if (this.disposed || this.visible === visible) return;
+    this.visible = visible;
+    if (visible) await this.schedule();
+    else this.cancel();
   }
 
   async updateCurrentTime(currentTime: number): Promise<void> {
-    if (this.disposed || this.preTranslation) return;
-    const windowEnd = currentTime + this.rollingWindowSeconds;
-    const indices = this.cues.flatMap((cue, index) =>
-      cue.end >= currentTime && cue.start <= windowEnd ? [index] : [],
-    );
-    await this.translateIndices(indices, this.generation);
+    this.currentTime = currentTime;
+    if (!this.preTranslation) await this.schedule();
   }
 
   activeCue(currentTime: number): BilingualSubtitleCue | undefined {
@@ -191,77 +184,103 @@ export class SubtitleEngine {
 
   dispose(): void {
     this.disposed = true;
-    this.generation += 1;
+    this.cancel();
     this.listeners.clear();
   }
 
-  private async translateIndices(
-    indices: readonly number[],
-    generation: number,
-  ): Promise<void> {
-    let batch: number[] = [];
-    let chars = 0;
-    const batches: number[][] = [];
-    for (const index of indices) {
-      const cue = this.cues[index];
-      if (!cue || cue.translation !== undefined) continue;
-      if (
-        batch.length &&
-        (batch.length >= MAX_CUES_PER_BATCH ||
-          chars + cue.text.length > MAX_CHARS_PER_BATCH)
-      ) {
-        batches.push(batch);
-        batch = [];
-        chars = 0;
-      }
-      batch.push(index);
-      chars += cue.text.length;
-    }
-    if (batch.length) batches.push(batch);
-
-    for (const item of batches) {
-      if (this.disposed || generation !== this.generation) return;
-      await Promise.all(
-        item.map(async (index) => {
-          const cue = this.cues[index];
-          if (!cue) return;
-          try {
-            const translation = await this.translate(cue.text);
-            if (generation === this.generation && this.cues[index] === cue) {
-              cue.translation = translation;
-              cue.translationError = false;
-              this.emit();
-            }
-          } catch {
-            if (generation === this.generation && this.cues[index] === cue) {
-              cue.translationError = true;
-              this.emit();
-            }
-          }
-        }),
-      );
-      if (generation !== this.generation) return;
-    }
+  private cancel(): void {
+    const run = this.run;
+    this.run = undefined;
+    run?.controller.abort();
   }
 
-  private translate(text: string): Promise<string> {
+  private schedule(): Promise<void> | undefined {
+    if (this.disposed || !this.visible) return;
+    if (this.run) return this.run.done;
+    const controller = new AbortController();
+    const done = this.translateAvailable(controller.signal).finally(() => {
+      if (this.run?.controller === controller) this.run = undefined;
+    });
+    this.run = { controller, done };
+    return done;
+  }
+
+  private async translateAvailable(signal: AbortSignal): Promise<void> {
     const from = this.ctx.config.sourceLanguage;
     const to = this.ctx.config.targetLanguage;
-    const key = `${from}\u0000${to}\u0000${text}`;
-    const cached = this.cache.get(key);
-    if (cached !== undefined) return Promise.resolve(cached);
-    const pending = this.inFlight.get(key);
-    if (pending) return pending;
+    const key = (text: string): string => `${from}\u0000${to}\u0000${text}`;
+    const failed = new Set<string>();
+    while (!signal.aborted) {
+      const currentTime = this.currentTime;
+      const upcoming = this.cues.filter((cue) => cue.end > currentTime);
+      const eligible = this.preTranslation
+        ? [...upcoming, ...this.cues.filter((cue) => cue.end <= currentTime)]
+        : upcoming.filter(
+            (cue) => cue.start <= currentTime + this.rollingWindowSeconds,
+          );
+      const batch = new Map<string, BilingualSubtitleCue[]>();
+      let chars = 0;
+      let restored = false;
+      for (const cue of eligible) {
+        if (cue.translation !== undefined) continue;
+        const cached = this.cache.get(key(cue.text));
+        if (cached !== undefined) {
+          cue.translation = cached;
+          cue.translationError = false;
+          restored = true;
+          continue;
+        }
+        if (failed.has(cue.text)) continue;
+        const copies = batch.get(cue.text);
+        if (copies) copies.push(cue);
+        else if (
+          batch.size < MAX_CUES_PER_BATCH &&
+          chars + cue.text.length <= MAX_CHARS_PER_BATCH
+        ) {
+          batch.set(cue.text, [cue]);
+          chars += cue.text.length;
+        }
+      }
+      if (restored) this.emit();
+      if (signal.aborted || !batch.size) return;
 
-    const request = this.ctx
-      .translateText(text, from, to)
-      .then((translation) => {
-        this.cache.set(key, translation);
-        return translation;
-      })
-      .finally(() => this.inFlight.delete(key));
-    this.inFlight.set(key, request);
-    return request;
+      const texts = [...batch.keys()];
+      const onResult = (
+        index: number,
+        result: PromiseSettledResult<string>,
+      ): void => {
+        if (signal.aborted) return;
+        const text = texts[index];
+        const cues = batch.get(text);
+        if (!cues) return;
+        batch.delete(text);
+        if (result.status === "fulfilled") {
+          this.cache.set(key(text), result.value);
+          for (const cue of cues) {
+            cue.translation = result.value;
+            cue.translationError = false;
+          }
+        } else {
+          failed.add(text);
+          for (const cue of cues) cue.translationError = true;
+        }
+        this.emit();
+      };
+      try {
+        await this.ctx.translateSubtitleBatch(texts, from, to, {
+          signal,
+          onResult,
+        });
+      } finally {
+        // If the transport stopped early, settle the remaining cues as failed.
+        texts.forEach((_, index) =>
+          onResult(index, {
+            status: "rejected",
+            reason: "Missing subtitle result",
+          }),
+        );
+      }
+    }
   }
 
   private emit(): void {

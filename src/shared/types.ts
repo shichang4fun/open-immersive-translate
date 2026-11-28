@@ -48,6 +48,8 @@ export interface Paragraph {
   text: string;
   /** Placeholder identifier to original inline element. */
   placeholders: Map<string, Element>;
+  /** Previous encoding of this exact DOM, with markers mapped to the current encoding. */
+  legacyEncoding?: LegacyParagraphEncoding;
   /** Detected source language when detection has run. */
   lang?: LangCode;
 }
@@ -61,11 +63,17 @@ export interface PlaceholderStyle {
 /** Scheduler priority for one paragraph. */
 export type TranslationPriority = "normal" | "viewport" | "interactive";
 
+export interface LegacyParagraphEncoding {
+  text: string;
+  replacements: Record<string, string>;
+}
+
 /** Serializable paragraph input sent from a content script to the background. */
 export interface TranslateParagraph {
   id: string;
   text: string;
   priority?: TranslationPriority;
+  legacyEncoding?: LegacyParagraphEncoding;
 }
 
 /** Optional page context available to context-aware translation prompts. */

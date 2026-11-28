@@ -1,6 +1,7 @@
 export interface MutationObserverOptions {
   debounceMs?: number;
   excludeSelectors?: readonly string[];
+  attributeFilter?: string[];
 }
 
 function owningElement(node: Node): Element | null {
@@ -73,7 +74,7 @@ export function observeMutations(
         continue;
       }
 
-      if (record.type === "characterData") {
+      if (record.type === "characterData" || record.type === "attributes") {
         queue(record.target);
         continue;
       }
@@ -95,6 +96,7 @@ export function observeMutations(
 
   observer.observe(root, {
     characterData: true,
+    attributeFilter: options.attributeFilter,
     childList: true,
     subtree: true,
   });

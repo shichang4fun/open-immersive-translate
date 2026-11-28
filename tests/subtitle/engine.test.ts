@@ -3,19 +3,95 @@ import { describe, expect, it, vi } from "vitest";
 import {
   batchCueSentences,
   SubtitleEngine,
+  MAX_CUES_PER_BATCH,
   MAX_DISPLAY_CHARS,
   MAX_DISPLAY_SECONDS,
 } from "../../src/content/features/subtitle/engine";
-import type { FeatureContext } from "../../src/content/features/context";
+import type { SubtitleTranslationContext } from "../../src/content/features/context";
 
-function context(translateText = vi.fn(async (text: string) => `译:${text}`)) {
+type TranslateBatch = SubtitleTranslationContext["translateSubtitleBatch"];
+
+function context(
+  translateText: (text: string) => Promise<string> = vi.fn(
+    async (text: string) => `译:${text}`,
+  ),
+): SubtitleTranslationContext {
   return {
-    config: { sourceLanguage: "en", targetLanguage: "zh-CN" },
-    translateText,
-  } as unknown as Pick<FeatureContext, "config" | "translateText">;
+    config: {
+      sourceLanguage: "en",
+      targetLanguage: "zh-CN",
+    } as SubtitleTranslationContext["config"],
+    translateSubtitleBatch: async (texts, _from, _to, { onResult }) => {
+      await Promise.all(
+        texts.map((text, index) =>
+          translateText(text).then(
+            (value) => onResult(index, { status: "fulfilled", value }),
+            (reason: unknown) =>
+              onResult(index, { status: "rejected", reason }),
+          ),
+        ),
+      );
+    },
+  };
 }
 
 describe("SubtitleEngine", () => {
+  it("sends distinct subtitle fragments in one provider batch and maps replies by index", async () => {
+    const translateSubtitleBatch = vi.fn<TranslateBatch>(
+      async (texts, _from, _to, { onResult }) => {
+        onResult(1, { status: "fulfilled", value: `译:${texts[1]}` });
+        onResult(0, { status: "fulfilled", value: `译:${texts[0]}` });
+      },
+    );
+    const engine = new SubtitleEngine({ ...context(), translateSubtitleBatch });
+    await engine.load([
+      { start: 0, end: 1, text: "First." },
+      { start: 2, end: 3, text: "Second." },
+      { start: 4, end: 5, text: "First." },
+    ]);
+    expect(translateSubtitleBatch).toHaveBeenCalledOnce();
+    expect(translateSubtitleBatch.mock.calls[0][0]).toEqual([
+      "First.",
+      "Second.",
+    ]);
+    expect(engine.bilingualCues.map((cue) => cue.translation)).toEqual([
+      "译:First.",
+      "译:Second.",
+      "译:First.",
+    ]);
+  });
+
+  it("starts no background batches, cancels when hidden and resumes from current playback", async () => {
+    const translateSubtitleBatch = vi.fn<TranslateBatch>(
+      async (_texts, _from, _to, { signal }) => {
+        await new Promise<void>((done) =>
+          signal.addEventListener("abort", () => done(), { once: true }),
+        );
+      },
+    );
+    const engine = new SubtitleEngine(
+      { ...context(), translateSubtitleBatch },
+      { visible: false },
+    );
+    await engine.load([
+      { start: 0, end: 1, text: "First." },
+      { start: 18, end: 19, text: "Current." },
+    ]);
+    expect(translateSubtitleBatch).not.toHaveBeenCalled();
+    const initial = engine.setVisible(true, 0);
+    const signal = translateSubtitleBatch.mock.calls[0][3].signal;
+    await engine.setVisible(false, 1);
+    expect(signal.aborted).toBe(true);
+    await initial;
+    const resumed = engine.setVisible(true, 18);
+    expect(translateSubtitleBatch.mock.calls[1][0]).toEqual([
+      "Current.",
+      "First.",
+    ]);
+    engine.dispose();
+    await resumed;
+  });
+
   it("publishes each translation without waiting for a slow neighbour", async () => {
     let finish!: (value: string) => void;
     const slow = new Promise<string>((resolve) => {
@@ -131,13 +207,13 @@ describe("SubtitleEngine", () => {
         text: `Sentence ${i}.`,
       })),
     );
-    expect(translateText).toHaveBeenCalledTimes(50);
+    expect(translateText).toHaveBeenCalledTimes(MAX_CUES_PER_BATCH);
     engine.dispose();
     listener.mockClear();
     resolve("译文");
     await loaded;
     await engine.updateCurrentTime(65);
-    expect(translateText).toHaveBeenCalledTimes(50);
+    expect(translateText).toHaveBeenCalledTimes(MAX_CUES_PER_BATCH);
     expect(listener).not.toHaveBeenCalled();
   });
 

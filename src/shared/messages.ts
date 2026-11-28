@@ -40,6 +40,8 @@ export interface TranslateMessage {
   service?: string;
   glossary?: GlossaryEntry[];
   context?: TranslationContext;
+  /** Stable page identity when its live prompt context can vary between visits. */
+  cacheScope?: string;
   priority?: "normal" | "viewport" | "interactive";
 }
 

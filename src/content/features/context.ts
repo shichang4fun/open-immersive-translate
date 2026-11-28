@@ -9,3 +9,18 @@ export interface FeatureContext {
   toggleTranslate(): void;
   isTranslated(): boolean;
 }
+
+export interface SubtitleBatchOptions {
+  signal: AbortSignal;
+  onResult(index: number, result: PromiseSettledResult<string>): void;
+}
+
+export interface SubtitleTranslationContext {
+  config: Config;
+  translateSubtitleBatch(
+    texts: readonly string[],
+    from: string,
+    to: string,
+    options: SubtitleBatchOptions,
+  ): Promise<void>;
+}

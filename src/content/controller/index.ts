@@ -136,15 +136,25 @@ export async function init(): Promise<() => void> {
       initInputTranslation(context),
       initAiWriting(context),
       initSearchEnhancement(context),
-      initSubtitles(context),
+      initSubtitles({
+        get config() {
+          return current.config;
+        },
+        translateSubtitleBatch: (texts, from, to, options) =>
+          current.translateSubtitleBatch(texts, from, to, options),
+      }),
     ];
   };
 
-  const refresh = async (incomingConfig?: Config): Promise<void> => {
+  const refresh = async (
+    incomingConfig?: Config,
+    isCurrent: () => boolean = () => true,
+  ): Promise<void> => {
     const [config, rule] = await Promise.all([
       incomingConfig ?? sendToBackground({ type: "getConfig" }),
       sendToBackground({ type: "getRule", url: window.location.href }),
     ]);
+    if (!isCurrent()) return;
     const minimum =
       (rule as { mainFrameMinTextCount?: number }).mainFrameMinTextCount ??
       (config as { mainFrameMinTextCount?: number }).mainFrameMinTextCount ??
@@ -176,6 +186,7 @@ export async function init(): Promise<() => void> {
     } else {
       controller.update(config, rule);
     }
+    if (youtubeNavigating) controller.suspendForNavigation();
     mountFeatures(controller);
     if (!controller.isTranslated() && controller.shouldAutoTranslate())
       controller.start();
@@ -184,6 +195,52 @@ export async function init(): Promise<() => void> {
     debugState.config = config;
     debugState.active = controller.isTranslated();
   };
+
+  const queueRefresh = (run: () => Promise<void>): void => {
+    refreshQueue = refreshQueue.then(run).catch((error: unknown) => {
+      debugState.error = error;
+      console.error("[imt] Content refresh failed", error);
+    });
+  };
+  const isYouTube =
+    frameSync.isTop && /(^|\.)youtube\.com$/.test(window.location.hostname);
+  let youtubeNavigating = false;
+  let youtubeNavigation = 0;
+  let youtubeUrl = window.location.href;
+  const startYouTubeNavigation = (): void => {
+    youtubeNavigation += 1;
+    youtubeNavigating = true;
+    controller?.suspendForNavigation();
+  };
+  const finishYouTubeNavigation = (): void => {
+    const url = window.location.href;
+    if (!youtubeNavigating && url === youtubeUrl) return;
+    if (!youtubeNavigating) startYouTubeNavigation();
+    const navigation = youtubeNavigation;
+    youtubeUrl = url;
+    const isCurrent = (): boolean => youtubeNavigation === navigation;
+    queueRefresh(async () => {
+      if (!isCurrent()) return;
+      try {
+        await refresh(undefined, isCurrent);
+      } finally {
+        if (isCurrent()) {
+          youtubeNavigating = false;
+          controller?.resumeAfterNavigation();
+        }
+      }
+    });
+  };
+  if (isYouTube) {
+    // The page's history calls can run outside Chrome's isolated extension
+    // world, and a popstate can precede replacement of the watch DOM.
+    document.addEventListener("yt-navigate-start", startYouTubeNavigation, true);
+    document.addEventListener(
+      "yt-navigate-finish",
+      finishYouTubeNavigation,
+      true,
+    );
+  }
 
   const runtimeListener = (message: unknown): unknown => {
     if (
@@ -238,13 +295,17 @@ export async function init(): Promise<() => void> {
     } else if (incoming.type === "translateSelection" && frameSync.isTop) {
       if (controller) showSelectionTranslation(controller, incoming.text);
     } else if (incoming.type === "configChanged") {
-      refreshQueue = refreshQueue.then(() => refresh(incoming.config));
+      queueRefresh(() => refresh(incoming.config));
     }
     return undefined;
   };
   browser.runtime.onMessage.addListener(runtimeListener);
-  const stopUrl = onUrlChange(() => {
-    refreshQueue = refreshQueue.then(() => refresh());
+  const stopUrl = onUrlChange((url) => {
+    if (isYouTube && (youtubeNavigating || url === youtubeUrl)) return;
+    const navigation = youtubeNavigation;
+    queueRefresh(() =>
+      refresh(undefined, () => youtubeNavigation === navigation),
+    );
   });
 
   try {
@@ -257,6 +318,19 @@ export async function init(): Promise<() => void> {
   return () => {
     browser.runtime.onMessage.removeListener(runtimeListener);
     stopUrl();
+    if (isYouTube) {
+      document.removeEventListener(
+        "yt-navigate-start",
+        startYouTubeNavigation,
+        true,
+      );
+      document.removeEventListener(
+        "yt-navigate-finish",
+        finishYouTubeNavigation,
+        true,
+      );
+    }
+    youtubeNavigation += 1;
     frameSync.dispose();
     controller?.destroy();
     for (const dispose of featureDisposers) dispose();
