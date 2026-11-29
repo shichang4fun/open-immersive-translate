@@ -33,16 +33,10 @@ html[data-imt-platform="ios"] body {
   gap: 12px;
 }
 .popup-brand {
-  display: grid;
-  place-items: center;
   flex: none;
   width: 38px;
   height: 38px;
-  border-radius: 11px;
-  background: var(--ui-accent-soft);
-  color: var(--ui-accent);
-  font-size: 21px;
-  font-weight: 650;
+  object-fit: contain;
 }
 .popup-heading {
   flex: 1;

@@ -153,9 +153,13 @@ export function Popup(): preact.JSX.Element {
   return (
     <main class="popup-shell">
       <header class="popup-header">
-        <span class="popup-brand" aria-hidden="true">
-          译
-        </span>
+        <img
+          class="popup-brand"
+          src={browser.runtime.getURL("icons/bilingual-128.png")}
+          alt=""
+          width={38}
+          height={38}
+        />
         <div class="popup-heading">
           <h1>{t("app.name")}</h1>
           {hostname && <p title={hostname}>{hostname}</p>}

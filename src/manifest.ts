@@ -5,6 +5,12 @@ export default defineManifest({
   name: "Bilingual Translator",
   description: "Paragraph-level bilingual web translation.",
   version: "0.0.1",
+  icons: {
+    16: "icons/bilingual-16.png",
+    32: "icons/bilingual-32.png",
+    48: "icons/bilingual-48.png",
+    128: "icons/bilingual-128.png",
+  },
   permissions: [
     "storage",
     "alarms",
@@ -85,5 +91,10 @@ export default defineManifest({
   options_page: "options.html",
   action: {
     default_popup: "popup.html",
+    default_icon: {
+      16: "icons/bilingual-16.png",
+      24: "icons/bilingual-24.png",
+      32: "icons/bilingual-32.png",
+    },
   },
 });
