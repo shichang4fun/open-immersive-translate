@@ -29,6 +29,7 @@ import {
 import { findMainContent } from "../extract/main-area";
 import { joinPreLikeTranslation, splitPreLikeText } from "../extract/pre-like";
 import { extractParagraphs, extractTitle } from "../extract/scanner";
+import type { SubtitleBatchOptions } from "../features/context";
 import { observeMutations } from "../observe/mutation";
 import { translateImmediately } from "../observe/immediate";
 import { observeViewport, type ViewportObserver } from "../observe/viewport";
@@ -37,6 +38,7 @@ import {
   injectStyles,
   markTranslated,
   removeAll as removeRenderedTranslations,
+  removeTranslation,
   renderTranslation,
   setError,
   setLoading,
@@ -66,6 +68,16 @@ type HistoryContext = Omit<
   "paragraph_id" | "paragraph_index" | "source_text" | "translated_text"
 >;
 
+function watchCacheScope(location: Location): string | undefined {
+  if (
+    location.pathname !== "/watch" ||
+    !/(^|\.)youtube\.com$/.test(location.hostname)
+  )
+    return undefined;
+  const videoId = new URLSearchParams(location.search).get("v");
+  return videoId ? `youtube-watch:${videoId}` : undefined;
+}
+
 interface PendingRequest {
   message: TranslatePortMessage;
   historyContext?: HistoryContext;
@@ -88,6 +100,7 @@ export class TranslationController implements PageControllerActions {
   rule: AdvancedPageRule;
 
   private active = false;
+  private navigating = false;
   private scope: "main" | "whole";
   private immediate: boolean;
   private mask: boolean;
@@ -173,6 +186,23 @@ export class TranslationController implements PageControllerActions {
     this.active = true;
     this.scope = scope;
     this.injectPageStyles();
+    this.scanActivePage();
+  }
+
+  suspendForNavigation(): void {
+    if (this.navigating) return;
+    this.navigating = true;
+    this.clearPage();
+  }
+
+  resumeAfterNavigation(): void {
+    if (!this.navigating) return;
+    this.navigating = false;
+    this.scanActivePage();
+  }
+
+  private scanActivePage(): void {
+    if (!this.active || this.navigating) return;
     if (!this.immediate) {
       this.viewport = observeViewport([], (ids) => {
         void this.translateParagraphIds(ids, "viewport");
@@ -253,12 +283,13 @@ export class TranslationController implements PageControllerActions {
   }
 
   async translateParagraph(container: Element): Promise<void> {
+    if (this.navigating) return;
     const paragraph = extractParagraphs(container, this.extractionRule()).find(
       (candidate) => candidate.container === container,
     ) as AdvancedParagraph | undefined;
     if (!paragraph || !this.registerParagraph(paragraph)) return;
     const override = await this.overrideStore.get(paragraph.id);
-    if (!this.paragraphs.has(paragraph.id)) return;
+    if (this.paragraphs.get(paragraph.id) !== paragraph) return;
     if (override !== undefined) {
       this.renderText(paragraph, override, false);
       return;
@@ -268,6 +299,23 @@ export class TranslationController implements PageControllerActions {
 
   translateText(text: string, from: string, to: string): Promise<string> {
     return this.requestText(text, from, to, "interactive");
+  }
+
+  async translateSubtitleBatch(
+    texts: readonly string[],
+    from: string,
+    to: string,
+    { signal, onResult }: SubtitleBatchOptions,
+  ): Promise<void> {
+    if (!texts.length || signal.aborted) return;
+    await Promise.all(
+      this.requestTexts(texts, from, to, "normal", signal).map((promise, index) =>
+        promise.then(
+          (value) => onResult(index, { status: "fulfilled", value }),
+          (reason: unknown) => onResult(index, { status: "rejected", reason }),
+        ),
+      ),
+    );
   }
 
   translateActiveInput(): void {
@@ -304,6 +352,10 @@ export class TranslationController implements PageControllerActions {
 
   removeAll(): void {
     this.active = false;
+    this.clearPage();
+  }
+
+  private clearPage(): void {
     this.generation += 1;
     this.viewport?.disconnect();
     this.viewport = undefined;
@@ -319,6 +371,9 @@ export class TranslationController implements PageControllerActions {
     this.pendingIds.clear();
     this.renderedIds.clear();
     this.errorIds.clear();
+    for (const paragraph of this.paragraphs.values()) {
+      removeTranslation(paragraph);
+    }
     this.paragraphs.clear();
     removeRenderedTranslations(document);
     this.injectPageStyles();
@@ -389,7 +444,11 @@ export class TranslationController implements PageControllerActions {
       () => {
         if (this.active) void this.rescan();
       },
-      { excludeSelectors: this.rule.mutationExcludeSelectors },
+      {
+        excludeSelectors: this.rule.mutationExcludeSelectors,
+        attributeFilter:
+          this.rule.id === "youtube" ? ["hidden", "is-expanded"] : undefined,
+      },
     );
   }
 
@@ -418,30 +477,73 @@ export class TranslationController implements PageControllerActions {
   }
 
   private async rescan(): Promise<void> {
-    if (!this.active || !document.body) return;
+    if (!this.active || this.navigating || !document.body) return;
+    const generation = this.generation;
     const found = extractParagraphs(
       this.scanRoot(),
       this.extractionRule(),
     ) as AdvancedParagraph[];
     const title = extractTitle(document, this.extractionRule());
     if (title) found.unshift(title as AdvancedParagraph);
-    const queued: string[] = [];
+    this.retireReplacedParagraphs(found);
+    const queued: AdvancedParagraph[] = [];
     for (const paragraph of found) {
       if (!this.registerParagraph(paragraph)) continue;
       const override = await this.overrideStore.get(paragraph.id);
-      if (!this.active) return;
+      if (generation !== this.generation) return;
+      if (this.paragraphs.get(paragraph.id) !== paragraph) continue;
       if (override !== undefined) this.renderText(paragraph, override, false);
-      else queued.push(paragraph.id);
+      else queued.push(paragraph);
     }
+    const current = queued.filter(
+      (paragraph) => this.paragraphs.get(paragraph.id) === paragraph,
+    );
     if (this.immediate) {
-      await this.translateIdsImmediately(queued);
+      await this.translateIdsImmediately(current.map(({ id }) => id));
     } else {
-      for (const id of queued) {
-        const paragraph = this.paragraphs.get(id);
-        if (paragraph) this.viewport?.add([id, paragraph.container]);
+      for (const { id, container } of current) {
+        this.viewport?.add([id, container]);
       }
     }
     this.emitState();
+  }
+
+  private retireReplacedParagraphs(found: readonly AdvancedParagraph[]): void {
+    const byId = new Map(found.map((paragraph) => [paragraph.id, paragraph]));
+    // In translation-only mode the scanner can skip source text we hid.
+    const scanned =
+      this.currentMode() === "translation"
+        ? new Set<Element>()
+        : new Set(found.map(({ container }) => container));
+    const retired = new Set<string>();
+    for (const [id, paragraph] of this.paragraphs) {
+      const replacement = byId.get(id);
+      if (
+        paragraph.container.isConnected &&
+        (replacement
+          ? replacement.container === paragraph.container &&
+            replacement.text === paragraph.text
+          : !scanned.has(paragraph.container))
+      )
+        continue;
+      retired.add(id);
+      this.paragraphs.delete(id);
+      this.pendingIds.delete(id);
+      this.renderedIds.delete(id);
+      this.errorIds.delete(id);
+      this.viewport?.remove(id);
+      removeTranslation(paragraph);
+    }
+    if (!retired.size) return;
+    for (const [requestId, request] of this.requests) {
+      for (const id of request.remaining) {
+        if (retired.has(id)) request.remaining.delete(id);
+      }
+      if (request.remaining.size) continue;
+      this.requests.delete(requestId);
+      this.post({ type: "cancel", requestId });
+      request.resolve();
+    }
   }
 
   private registerParagraph(paragraph: AdvancedParagraph): boolean {
@@ -470,9 +572,13 @@ export class TranslationController implements PageControllerActions {
   }
 
   private translateIdsImmediately(ids: readonly string[]): Promise<void> {
+    const generation = this.generation;
     return translateImmediately(
       ids,
-      (id) => this.translateParagraphIds([id], "normal"),
+      (id) =>
+        generation === this.generation
+          ? this.translateParagraphIds([id], "normal")
+          : Promise.resolve(),
       { concurrency: this.config.immediateTranslationConcurrency ?? 4 },
     );
   }
@@ -515,12 +621,18 @@ export class TranslationController implements PageControllerActions {
     const message: TranslatePortMessage = {
       type: "translate",
       requestId,
-      paragraphs: paragraphs.map(({ id, text }) => ({ id, text, priority })),
+      paragraphs: paragraphs.map(({ id, text, legacyEncoding }) => ({
+        id,
+        text,
+        priority,
+        ...(legacyEncoding && { legacyEncoding }),
+      })),
       from: this.config.sourceLanguage,
       to: this.config.targetLanguage,
       service: this.runtimeService ?? this.rule.service ?? this.config.service,
       glossary: this.glossary(),
       context: this.context(),
+      cacheScope: watchCacheScope(window.location),
       priority,
     };
     this.emitState();
@@ -563,7 +675,11 @@ export class TranslationController implements PageControllerActions {
         },
         { concurrency: this.config.immediateTranslationConcurrency ?? 4 },
       );
-      if (generation !== this.generation) return;
+      if (
+        generation !== this.generation ||
+        this.paragraphs.get(paragraph.id) !== paragraph
+      )
+        return;
       this.renderText(
         paragraph,
         joinPreLikeTranslation(lines, translations),
@@ -571,7 +687,11 @@ export class TranslationController implements PageControllerActions {
         historyContext,
       );
     } catch {
-      if (generation !== this.generation) return;
+      if (
+        generation !== this.generation ||
+        this.paragraphs.get(paragraph.id) !== paragraph
+      )
+        return;
       this.pendingIds.delete(paragraph.id);
       this.errorIds.add(paragraph.id);
       setError(paragraph, controllerT("translationFailed"), () => {
@@ -587,12 +707,26 @@ export class TranslationController implements PageControllerActions {
     to: string,
     priority: TranslationPriority,
   ): Promise<string> {
-    const id = `text-${Date.now().toString(36)}-${++this.sequence}`;
+    return this.requestTexts([text], from, to, priority)[0];
+  }
+
+  private requestTexts(
+    texts: readonly string[],
+    from: string,
+    to: string,
+    priority: TranslationPriority,
+    signal?: AbortSignal,
+  ): Promise<string>[] {
     const requestId = this.newRequestId();
+    const paragraphs = texts.map((text, index) => ({
+      id: `${requestId}-text-${index}`,
+      text,
+      priority,
+    }));
     const message: TranslatePortMessage = {
       type: "translate",
       requestId,
-      paragraphs: [{ id, text, priority }],
+      paragraphs,
       from: normalizeLang(from),
       to: normalizeLang(to),
       service: this.runtimeService ?? this.rule.service ?? this.config.service,
@@ -600,15 +734,29 @@ export class TranslationController implements PageControllerActions {
       context: this.context(),
       priority,
     };
-    return new Promise<string>((resolve, reject) => {
-      this.textWaiters.set(id, { resolve, reject });
-      this.requests.set(requestId, {
-        message,
-        remaining: new Set([id]),
-        resolve: () => undefined,
-      });
-      this.post(message);
+    const remaining = new Set(paragraphs.map(({ id }) => id));
+    const promises = paragraphs.map(
+      ({ id }) =>
+        new Promise<string>((resolve, reject) => {
+          this.textWaiters.set(id, { resolve, reject });
+        }),
+    );
+    const cancel = (): void => {
+      this.requests.delete(requestId);
+      this.post({ type: "cancel", requestId });
+      for (const id of remaining) {
+        this.textWaiters.get(id)?.reject(new Error("Translation cancelled."));
+        this.textWaiters.delete(id);
+      }
+    };
+    this.requests.set(requestId, {
+      message,
+      remaining,
+      resolve: () => signal?.removeEventListener("abort", cancel),
     });
+    signal?.addEventListener("abort", cancel, { once: true });
+    this.post(message);
+    return promises;
   }
 
   private glossary(): Array<{ k: string; v: string }> {
@@ -681,7 +829,7 @@ export class TranslationController implements PageControllerActions {
     const request = this.requests.get(message.requestId);
     if (!request) return;
     for (const result of message.results) {
-      request.remaining.delete(result.id);
+      if (!request.remaining.delete(result.id)) continue;
       const waiter = this.textWaiters.get(result.id);
       if (waiter) {
         this.textWaiters.delete(result.id);

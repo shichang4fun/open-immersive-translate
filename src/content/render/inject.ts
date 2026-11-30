@@ -176,7 +176,9 @@ function appendTarget(
 }
 
 function newState(paragraph: Paragraph): RenderState {
-  removeTranslation(paragraph);
+  const current = statesByContainer.get(paragraph.container);
+  if (current) clearState(current);
+  else paragraph.container.removeAttribute("data-imt-id");
   const state: RenderState = {
     paragraph,
     injected: [],
@@ -364,9 +366,12 @@ export function setError(
 /** Remove the rendered state for one paragraph and restore its source DOM. */
 export function removeTranslation(paragraph: Paragraph): void {
   const state = statesByContainer.get(paragraph.container);
-  if (state) {
+  if (state?.paragraph === paragraph) {
     clearState(state);
-  } else {
+  } else if (
+    !state &&
+    paragraph.container.getAttribute("data-imt-id") === paragraph.id
+  ) {
     paragraph.container.removeAttribute("data-imt-id");
   }
 }

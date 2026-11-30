@@ -1,4 +1,8 @@
-import type { Paragraph, Rule } from "../../shared/types";
+import type {
+  LegacyParagraphEncoding,
+  Paragraph,
+  Rule,
+} from "../../shared/types";
 import type {
   AdvancedPageRule,
   AdvancedParagraph,
@@ -8,6 +12,8 @@ import { encode } from "./placeholder";
 import { isPreLikeElement } from "./pre-like";
 
 const DEFAULT_PLACEHOLDER_STYLE = { open: "{", close: "}" } as const;
+const YOUTUBE_COMMENT_SELECTOR =
+  "ytd-comment-thread-renderer #content-text, ytd-comment-view-model #content-text";
 
 type CheckVisibilityElement = Element & {
   checkVisibility?: (options?: {
@@ -113,6 +119,14 @@ function isStayOriginal(element: Element, rule: Rule): boolean {
   return (
     hasTag(element, rule.stayOriginalTags ?? []) ||
     matchesAny(element, rule.stayOriginalSelectors ?? [])
+  );
+}
+
+function isYouTubeCommentImageSlot(element: Element): boolean {
+  return (
+    element.matches("span.ytAttributedStringInlineBlockMod") &&
+    !element.textContent?.trim() &&
+    Array.from(element.children).every((child) => child.tagName === "IMG")
   );
 }
 
@@ -239,12 +253,39 @@ export function extractParagraphs(root: Node, rule: Rule): Paragraph[] {
     const sourceText = plainText(nodes, rule).trim();
     if (sourceText.length < minimumLength) return;
 
-    const encoded = encode(
-      nodes,
-      DEFAULT_PLACEHOLDER_STYLE,
-      (element) => isStayOriginal(element, rule),
-      (element) => shouldSkipElement(element, rule),
-    );
+    const keepOriginal = (element: Element): boolean =>
+      isStayOriginal(element, rule);
+    const skip = (element: Element): boolean => shouldSkipElement(element, rule);
+    let encoded = encode(nodes, DEFAULT_PLACEHOLDER_STYLE, keepOriginal, skip);
+    let legacyEncoding: LegacyParagraphEncoding | undefined;
+    if (rule.id === "youtube" && container.matches(YOUTUBE_COMMENT_SELECTOR)) {
+      const slots = new Set(
+        Array.from(encoded.placeholders.values()).filter(
+          isYouTubeCommentImageSlot,
+        ),
+      );
+      if (slots.size) {
+        const legacy = encoded;
+        // YouTube renders emoji images asynchronously inside stable inline slots.
+        encoded = encode(
+          nodes,
+          DEFAULT_PLACEHOLDER_STYLE,
+          (element) => slots.has(element) || keepOriginal(element),
+          skip,
+        );
+        const ids = new Map(
+          Array.from(encoded.placeholders, ([id, element]) => [element, id]),
+        );
+        const replacements: Record<string, string> = {};
+        for (const [oldId, element] of legacy.placeholders) {
+          const id = ids.get(element);
+          replacements[`{${oldId}}`] = id ? `{${id}}` : "";
+          replacements[`{/${oldId}}`] =
+            id && !slots.has(element) ? `{/${id}}` : "";
+        }
+        legacyEncoding = { text: legacy.text.trim(), replacements };
+      }
+    }
     const text = encoded.text.trim();
     if (!text) return;
 
@@ -254,6 +295,7 @@ export function extractParagraphs(root: Node, rule: Rule): Paragraph[] {
       nodes: [...nodes],
       text,
       placeholders: encoded.placeholders,
+      ...(legacyEncoding && { legacyEncoding }),
     });
   };
 

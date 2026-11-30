@@ -11,11 +11,17 @@
 }
 html,
 body {
-  width: min(380px, 100vw);
+  /* Chrome sizes the toolbar popup from its content before config loads. */
+  width: 400px;
   font-size: 14px;
+}
+html[data-imt-platform="ios"],
+html[data-imt-platform="ios"] body {
+  width: 100%;
 }
 .popup-shell {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
   width: 100%;
   padding: 20px;
@@ -27,16 +33,10 @@ body {
   gap: 12px;
 }
 .popup-brand {
-  display: grid;
-  place-items: center;
   flex: none;
   width: 38px;
   height: 38px;
-  border-radius: 11px;
-  background: var(--ui-accent-soft);
-  color: var(--ui-accent);
-  font-size: 21px;
-  font-weight: 650;
+  object-fit: contain;
 }
 .popup-heading {
   flex: 1;
@@ -85,7 +85,7 @@ body {
   gap: 13px;
 }
 .popup-fields .ui-field {
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
 }
 .popup-fields .ui-field > label {
@@ -229,7 +229,7 @@ body {
 }
 
 .popup-fields .ui-field:last-child {
-  grid-template-columns: 94px minmax(0, 1fr);
+  grid-template-columns: max-content minmax(0, 1fr);
   align-items: center;
   gap: 10px;
 }

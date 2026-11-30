@@ -193,6 +193,129 @@ describe("TranslationScheduler", () => {
     expect(output).toEqual(["术语甲", "术语乙"]);
   });
 
+  it("reuses a watch translation across changing page context but isolates videos", async () => {
+    const service = new FakeService(
+      "primary",
+      10,
+      100,
+      { rps: 10_000, concurrency: 2 },
+      async ({ texts, context }) => ({
+        texts: texts.map(() => context?.title ?? ""),
+      }),
+    );
+    const scheduler = new TranslationScheduler({
+      cache: memoryCache(),
+      services: [service],
+    });
+    const outputs: string[] = [];
+    const translate = (
+      cacheScope: string,
+      title: string,
+      text = "Same comment on both videos",
+    ) => {
+      const watch = { cacheScope, context: { title, summary: title } };
+      return scheduler.translateParagraphs(
+        request({
+          ...watch,
+          items: [{ id: "comment", text }],
+          onResult: (batch) => {
+            outputs.push(batch[0]?.text ?? "");
+          },
+        }),
+      );
+    };
+
+    await translate("youtube-watch:first", "First video");
+    await translate("youtube-watch:second", "Second video");
+    await translate("youtube-watch:first", "First video after going back");
+    await translate("youtube-watch:second", "Second video after going forward");
+    await translate("youtube-watch:first", "First video, edited", "Edited comment");
+
+    expect(outputs).toEqual([
+      "First video",
+      "Second video",
+      "First video",
+      "Second video",
+      "First video, edited",
+    ]);
+    expect(service.calls).toHaveLength(3);
+  });
+
+  it("promotes a pre-normalization comment translation with its link markers remapped", async () => {
+    const cache = memoryCache();
+    const cacheScope = "youtube-watch:pinned-comment-fixture";
+    const previous = "{1}An offer {2}{3}{/2} {4}offer link{/4}{/1}";
+    const canonical = "{1}An offer {2} {3}offer link{/3}{/1}";
+    const key = {
+      serviceId: "primary",
+      from: "en",
+      to: "zh-CN",
+      variant: JSON.stringify({ glossary: [], scope: cacheScope }),
+    } as const;
+    await cache.set({ ...key, text: previous }, {
+      text: "{1}优惠 {2}{3}{/2} {4}活动链接{/4}{/1}",
+      ts: Date.now(),
+    });
+    const service = new FakeService(
+      "primary", 10, 100, { rps: 1000, concurrency: 1 },
+      async ({ texts }) => ({ texts }),
+    );
+    const scheduler = new TranslationScheduler({ cache, services: [service] });
+    const onResult = vi.fn();
+    await scheduler.translateParagraphs(request({
+      cacheScope,
+      items: [{
+        id: "comment",
+        text: canonical,
+        legacyEncoding: {
+          text: previous,
+          replacements: {
+            "{/2}": "", "{3}": "", "{/3}": "", "{4}": "{3}", "{/4}": "{/3}",
+          },
+        },
+      }],
+      onResult,
+    }));
+    const expected = "{1}优惠 {2} {3}活动链接{/3}{/1}";
+    expect(service.calls).toHaveLength(0);
+    expect(onResult).toHaveBeenCalledWith([{ id: "comment", text: expected }]);
+    expect(await cache.get({ ...key, text: canonical })).toMatchObject({ text: expected });
+  });
+
+  it("promotes a matching legacy translation to the watch cache", async () => {
+    const service = new FakeService(
+      "primary",
+      10,
+      100,
+      { rps: 10_000, concurrency: 2 },
+      async ({ texts }) => ({ texts: texts.map(() => "已经翻译") }),
+    );
+    const scheduler = new TranslationScheduler({
+      cache: memoryCache(),
+      services: [service],
+    });
+    const items = [{ id: "title", text: "A video title" }];
+    const context = { title: "A video title" };
+    const watch = { cacheScope: "youtube-watch:first" };
+    const results: string[] = [];
+
+    await scheduler.translateParagraphs(request({ items, context }));
+    for (const title of ["A video title", "A changed context title"]) {
+      await scheduler.translateParagraphs(
+        request({
+          ...watch,
+          items,
+          context: { title },
+          onResult: (batch) => {
+            results.push(batch[0]?.text ?? "");
+          },
+        }),
+      );
+    }
+    expect(results).toEqual(["已经翻译", "已经翻译"]);
+    expect(service.calls).toHaveLength(1);
+  });
+
   it("retries a network failure once and then uses the fallback service", async () => {
     const primary = new FakeService(
       "primary",

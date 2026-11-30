@@ -5,7 +5,7 @@ import {
   type SubtitleConfig,
   type SubtitleCue,
 } from "../../../shared/subtitle-types";
-import type { FeatureContext } from "../context";
+import type { SubtitleTranslationContext } from "../context";
 import {
   matchingSubtitleAdapters,
   SubtitleCaptureHub,
@@ -40,10 +40,8 @@ function mediaKey(media: HTMLMediaElement): string {
   return `${location.href}\u0000${media.currentSrc || media.getAttribute("src") || ""}`;
 }
 
-function resolveConfig(ctx: FeatureContext): SubtitleConfig {
-  const raw = ctx.config.subtitle as FeatureContext["config"]["subtitle"] &
-    Partial<SubtitleConfig>;
-  return { ...DEFAULT_SUBTITLE_CONFIG, ...raw };
+function resolveConfig(ctx: SubtitleTranslationContext): SubtitleConfig {
+  return { ...DEFAULT_SUBTITLE_CONFIG, ...ctx.config.subtitle };
 }
 
 function cueFingerprint(cues: readonly SubtitleCue[]): string {
@@ -60,7 +58,7 @@ async function persistConfig(config: SubtitleConfig): Promise<void> {
 }
 
 /** Initialize network and TextTrack subtitle adapters for the current page. */
-export function initSubtitles(ctx: FeatureContext): () => void {
+export function initSubtitles(ctx: SubtitleTranslationContext): () => void {
   let config = resolveConfig(ctx);
   const isYouTube = /(^|\.)youtube\.com$|(^|\.)youtubekids\.com$/.test(
     window.location.hostname,
@@ -159,6 +157,7 @@ export function initSubtitles(ctx: FeatureContext): () => void {
 
     const engine = new SubtitleEngine(ctx, {
       preTranslation: config.preTranslation,
+      visible: !document.hidden,
     });
     const renderer = new SubtitleRenderer(media, config, {
       experimental: track.experimental,
@@ -176,8 +175,14 @@ export function initSubtitles(ctx: FeatureContext): () => void {
     const updateRollingWindow = (): void => {
       void engine.updateCurrentTime(media.currentTime).catch(() => undefined);
     };
+    const updateVisibility = (): void => {
+      void engine
+        .setVisible(!document.hidden, media.currentTime)
+        .catch(() => undefined);
+    };
     media.addEventListener("timeupdate", updateRollingWindow);
     media.addEventListener("seeking", updateRollingWindow);
+    document.addEventListener("visibilitychange", updateVisibility);
 
     const session: SubtitleSession = {
       engine,
@@ -188,6 +193,7 @@ export function initSubtitles(ctx: FeatureContext): () => void {
         engine.dispose();
         media.removeEventListener("timeupdate", updateRollingWindow);
         media.removeEventListener("seeking", updateRollingWindow);
+        document.removeEventListener("visibilitychange", updateVisibility);
         renderer.dispose();
       },
     };

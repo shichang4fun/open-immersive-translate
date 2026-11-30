@@ -17,7 +17,7 @@ const browserMock = vi.hoisted(() => ({
 }));
 vi.mock("webextension-polyfill", () => ({ default: browserMock }));
 
-import type { FeatureContext } from "../../src/content/features/context";
+import type { SubtitleTranslationContext } from "../../src/content/features/context";
 import {
   initSubtitles,
   TOGGLE_SUBTITLE_PRETRANSLATION_MESSAGE,
@@ -58,9 +58,15 @@ function player(enabled = true, blocked = false) {
       neverTranslateSites: blocked ? [location.hostname] : [],
       sourceLanguage: "en",
       targetLanguage: "zh-CN",
-    },
-    translateText: vi.fn(async () => "你好。"),
-  } as unknown as FeatureContext;
+    } as SubtitleTranslationContext["config"],
+    translateSubtitleBatch: vi.fn<
+      SubtitleTranslationContext["translateSubtitleBatch"]
+    >(async (texts, _from, _to, { onResult }) => {
+      texts.forEach((_, index) =>
+        onResult(index, { status: "fulfilled", value: "你好。" }),
+      );
+    }),
+  };
   return { video, native, ctx };
 }
 const button = () =>
@@ -69,6 +75,24 @@ const button = () =>
     .shadowRoot!.querySelector("button")!;
 
 describe("subtitle feature initialization", () => {
+  it("waits for a background player to become visible before translating", async () => {
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    const { ctx } = player();
+    const dispose = initSubtitles(ctx);
+    try {
+      await vi.waitFor(() =>
+        expect(document.querySelector('[data-imt="subtitle-overlay"]')).not.toBeNull(),
+      );
+      expect(ctx.translateSubtitleBatch).not.toHaveBeenCalled();
+      hidden.mockReturnValue(false);
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.waitFor(() => expect(ctx.translateSubtitleBatch).toHaveBeenCalledOnce());
+    } finally {
+      dispose();
+      hidden.mockRestore();
+    }
+  });
+
   it.each([
     "/",
     "/results?search_query=test",
@@ -84,7 +108,7 @@ describe("subtitle feature initialization", () => {
       expect(
         document.querySelector('[data-imt="subtitle-overlay"]'),
       ).toBeNull();
-      expect(ctx.translateText).not.toHaveBeenCalled();
+      expect(ctx.translateSubtitleBatch).not.toHaveBeenCalled();
       expect(native.mode).toBe("showing");
     } finally {
       dispose();
@@ -105,7 +129,7 @@ describe("subtitle feature initialization", () => {
         document.querySelectorAll('[data-imt="subtitle-toggle"]'),
       ).toHaveLength(1);
       expect(main.querySelector('[data-imt="subtitle-toggle"]')).not.toBeNull();
-      expect(ctx.translateText).not.toHaveBeenCalled();
+      expect(ctx.translateSubtitleBatch).not.toHaveBeenCalled();
       expect(native.mode).toBe("showing");
     } finally {
       dispose();
@@ -144,7 +168,9 @@ describe("subtitle feature initialization", () => {
     const dispose = initSubtitles(ctx);
     try {
       expect(document.querySelector('[data-imt="subtitle-toggle"]')).toBeNull();
-      await vi.waitFor(() => expect(ctx.translateText).toHaveBeenCalled());
+      await vi.waitFor(() =>
+        expect(ctx.translateSubtitleBatch).toHaveBeenCalled(),
+      );
       expect(
         document.querySelector('[data-imt="subtitle-overlay"]'),
       ).not.toBeNull();
@@ -163,7 +189,7 @@ describe("subtitle feature initialization", () => {
     const dispose = initSubtitles(ctx);
     try {
       expect(button().getAttribute("aria-checked")).toBe("false");
-      expect(ctx.translateText).not.toHaveBeenCalled();
+      expect(ctx.translateSubtitleBatch).not.toHaveBeenCalled();
       expect(native.mode).toBe("showing");
     } finally {
       dispose();
@@ -176,7 +202,7 @@ describe("subtitle feature initialization", () => {
     const dispose = initSubtitles(ctx);
     try {
       expect(document.querySelector('[data-imt="subtitle-toggle"]')).toBeNull();
-      expect(ctx.translateText).not.toHaveBeenCalled();
+      expect(ctx.translateSubtitleBatch).not.toHaveBeenCalled();
       expect(native.mode).toBe("showing");
     } finally {
       dispose();
@@ -224,7 +250,7 @@ describe("subtitle feature initialization", () => {
     const { native, ctx } = player(false);
     const dispose = initSubtitles(ctx);
     expect(button().getAttribute("aria-checked")).toBe("false");
-    expect(ctx.translateText).not.toHaveBeenCalled();
+    expect(ctx.translateSubtitleBatch).not.toHaveBeenCalled();
     expect(native.mode).toBe("showing");
     button().click();
     await vi.waitFor(() =>
@@ -269,7 +295,7 @@ describe("subtitle feature initialization", () => {
     const { ctx } = player(true, true);
     const dispose = initSubtitles(ctx);
     expect(button().getAttribute("aria-checked")).toBe("false");
-    expect(ctx.translateText).not.toHaveBeenCalled();
+    expect(ctx.translateSubtitleBatch).not.toHaveBeenCalled();
     button().click();
     await vi.waitFor(() =>
       expect(button().getAttribute("aria-checked")).toBe("true"),
@@ -307,8 +333,8 @@ describe("subtitle feature initialization", () => {
         sourceLanguage: "en",
         targetLanguage: "zh-CN",
       },
-      translateText: vi.fn(),
-    } as unknown as FeatureContext);
+      translateSubtitleBatch: vi.fn(),
+    } as unknown as SubtitleTranslationContext);
     for (const listener of messageListeners) {
       listener({ type: TOGGLE_SUBTITLE_PRETRANSLATION_MESSAGE });
     }

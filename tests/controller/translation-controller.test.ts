@@ -46,6 +46,7 @@ import { DEFAULT_CONFIG } from "../../src/shared/config";
 import { TranslationController } from "../../src/content/controller/translation-controller";
 import { TRANSLATION_OVERRIDES_KEY } from "../../src/content/controller/editable";
 import { extractParagraphs } from "../../src/content/extract/scanner";
+import { removeAll as removeRenderedTranslations } from "../../src/content/render/inject";
 import type { AdvancedPageConfig } from "../../src/shared/j-types";
 import type { Config } from "../../src/shared/types";
 
@@ -65,11 +66,60 @@ afterEach(() => {
   controllerStorage.values = {};
   vi.clearAllMocks();
   document.documentElement.lang = "";
+  removeRenderedTranslations(document);
   document.head.replaceChildren();
   document.body.replaceChildren();
 });
 
 describe("TranslationController", () => {
+  it("translates a new comment element when it replaces one with the same text and path", async () => {
+    vi.useFakeTimers();
+    document.body.innerHTML =
+      '<main><p id="comment">A comment that was already translated.</p></main>';
+    const controller = new TranslationController(config(), {
+      ...generalRule,
+      selectors: ["#comment"],
+      isTranslateTitle: false,
+    });
+    try {
+      controller.start("main");
+      await vi.advanceTimersByTimeAsync(250);
+      const request = portPosts[0] as {
+        requestId: string;
+        paragraphs: Array<{ id: string }>;
+      };
+      portListeners[0]?.({
+        type: "translateResult",
+        requestId: request.requestId,
+        results: [{ id: request.paragraphs[0]!.id, text: "评论译文" }],
+        done: true,
+      });
+      const original = document.querySelector("#comment")!;
+      const replacement = document.createElement("p");
+      replacement.id = original.id;
+      replacement.textContent = "A comment that was already translated.";
+      original.replaceWith(replacement);
+      await vi.advanceTimersByTimeAsync(350);
+
+      expect(replacement.querySelector('[data-imt="loading"]')).not.toBeNull();
+      expect(original.querySelector('[data-imt="target"]')).toBeNull();
+      const retry = portPosts.at(-1) as typeof request;
+      expect(retry.requestId).not.toBe(request.requestId);
+      expect(retry.paragraphs).toEqual(request.paragraphs);
+      portListeners[0]?.({
+        type: "translateResult",
+        requestId: retry.requestId,
+        results: [{ id: retry.paragraphs[0]!.id, text: "评论译文" }],
+        done: true,
+      });
+      expect(replacement.querySelector('[data-imt="target"]')?.textContent).toBe(
+        "评论译文",
+      );
+    } finally {
+      controller.destroy();
+    }
+  });
+
   it("translates only main prose and sends domain glossary plus page context", async () => {
     vi.useFakeTimers();
     document.title = "Test article";
